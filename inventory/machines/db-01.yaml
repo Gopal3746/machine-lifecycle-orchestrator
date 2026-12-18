@@ -1,0 +1,10 @@
+name: db-01
+role: db
+desired_state: ready
+hardware:
+  cpus: 2
+  memory_mb: 2048
+  disk_gb: 20
+network:
+  mac: "52:54:00:00:00:02"
+  ssh_port: 2202

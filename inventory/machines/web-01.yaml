@@ -1,0 +1,10 @@
+name: web-01
+role: web
+desired_state: ready
+hardware:
+  cpus: 2
+  memory_mb: 1024
+  disk_gb: 10
+network:
+  mac: "52:54:00:00:00:01"
+  ssh_port: 2201
