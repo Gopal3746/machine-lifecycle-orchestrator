@@ -4,8 +4,8 @@ Declare machines as YAML in Git. The orchestrator's job is to make the real
 machines match. Machines are QEMU virtual machines; hardware management is
 simulated.
 
-**Status:** inventory validation and the lifecycle state machine. Nothing is
-provisioned yet.
+**Status:** inventory validation, the lifecycle state machine, and the state
+store. Nothing is provisioned yet.
 
 ## Usage
 
@@ -34,3 +34,12 @@ stateDiagram-v2
 
 Not drawn: any working phase can fail, and a retry resumes that same phase.
 Every other phase except `decommissioned` can move to `decommissioning`.
+
+## State and audit log
+
+`var/state.db` (SQLite, not committed) holds each machine's current phase and an
+event for every change. The two are written in one transaction, and database
+triggers reject edits to past events.
+
+    mlo status
+    mlo events --machine web-01    # JSON lines
