@@ -6,7 +6,10 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from mlo.driver import FakeDriver
 from mlo.inventory import InventoryError, load_inventory
+from mlo.lifecycle import Phase, Status
+from mlo.reconciler import MachinePlan, apply, plan
 from mlo.store import Store, StoreError
 
 
@@ -37,7 +40,27 @@ def _parser() -> argparse.ArgumentParser:
     events.add_argument("--machine", help="only this machine")
     events.set_defaults(run=_events)
 
-    for command in (status, events):
+    plan_cmd = commands.add_parser("plan", help="show what apply would change")
+    plan_cmd.set_defaults(run=_plan)
+
+    apply_cmd = commands.add_parser("apply", help="make machines match the inventory")
+    apply_cmd.add_argument(
+        "--driver", choices=["fake"], default="fake", help="machine backend"
+    )
+    apply_cmd.add_argument(
+        "--fail",
+        action="append",
+        default=[],
+        metavar="MACHINE:ACTION",
+        help="fake driver only: make this step fail (repeatable)",
+    )
+    apply_cmd.set_defaults(run=_apply)
+
+    for command in (plan_cmd, apply_cmd):
+        command.add_argument(
+            "--inventory", type=Path, default=Path("inventory/machines")
+        )
+    for command in (status, events, plan_cmd, apply_cmd):
         command.add_argument("--state", type=Path, default=Path("var/state.db"))
     return parser
 
@@ -72,3 +95,61 @@ def _open_existing(path: Path) -> Store:
     if not path.is_file():
         raise StoreError(f"{path}: no state recorded yet")
     return Store(path)
+
+
+def _plan(args: argparse.Namespace) -> int:
+    machines = load_inventory(args.inventory)
+    statuses = {}
+    if args.state.is_file():  # no state yet means every machine is new
+        with closing(Store(args.state)) as store:
+            statuses = store.all()
+    plans = plan(machines, statuses)
+    for p in plans:
+        print(_describe(p))
+    print(f"{sum(p.changes for p in plans)} machine(s) to change")
+    return 0
+
+
+def _apply(args: argparse.Namespace) -> int:
+    fail = []
+    for item in args.fail:
+        name, sep, action = item.partition(":")
+        if not sep:
+            print(f"error: --fail {item}: expected MACHINE:ACTION", file=sys.stderr)
+            return 2
+        fail.append((name, action))
+    try:
+        driver = FakeDriver(fail)
+    except ValueError as exc:
+        print(f"error: --fail: {exc}", file=sys.stderr)
+        return 2
+
+    machines = load_inventory(args.inventory)
+    with closing(Store(args.state)) as store:
+        plans = plan(machines, store.all())
+        for p in plans:
+            if p.note:
+                print(f"{p.name}  {p.note}")
+        results = apply(plans, store, driver, report=_print_change)
+
+    failed = sorted(n for n, s in results.items() if s and s.phase is Phase.FAILED)
+    if failed:
+        print(f"failed: {', '.join(failed)}")
+        return 1
+    print("all machines match the inventory")
+    return 0
+
+
+def _describe(p: MachinePlan) -> str:
+    current = p.current.phase if p.current else "new"
+    if p.note:
+        return f"{p.name}  {current}  {p.note}"
+    if not p.changes:
+        return f"{p.name}  {current}  up to date"
+    chain = [f"{current} (resume)" if p.resume else str(current), *p.steps]
+    return f"{p.name}  {' -> '.join(chain)}"
+
+
+def _print_change(name: str, old: Status | None, new: Status) -> None:
+    detail = f"  ({new.reason})" if new.reason else ""
+    print(f"{name}  {old.phase if old else 'new'} -> {new.phase}{detail}")

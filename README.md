@@ -4,8 +4,8 @@ Declare machines as YAML in Git. The orchestrator's job is to make the real
 machines match. Machines are QEMU virtual machines; hardware management is
 simulated.
 
-**Status:** inventory validation, the lifecycle state machine, and the state
-store. Nothing is provisioned yet.
+**Status:** the reconciler runs end to end against a fake driver, which
+records state but creates no real machines yet.
 
 ## Usage
 
@@ -43,3 +43,14 @@ triggers reject edits to past events.
 
     mlo status
     mlo events --machine web-01    # JSON lines
+
+## Plan and apply
+
+    mlo plan                          # what would change; never writes
+    mlo apply                         # make it so
+    mlo apply --fail web-01:burn_in   # fake driver: make one step fail
+
+Each transition is saved before the next starts. If `apply` crashes, the next
+run resumes the interrupted step, so every driver step must be safe to repeat.
+A failed machine stays failed until retries are added. Machines removed from
+the inventory are left alone; set `desired_state: absent` to remove one.
