@@ -77,8 +77,15 @@ def test_every_phase_can_be_removed(phase):
 def test_retry_resumes_the_phase_that_failed(phase):
     failed = Status(phase).fail("timed out")
     assert (failed.phase, failed.failed_during) == (Phase.FAILED, phase)
-    assert failed.reason == "timed out"
-    assert failed.retry() == Status(phase)
+    assert (failed.reason, failed.attempts) == ("timed out", 1)
+    assert failed.retry() == Status(phase, attempts=1)
+    assert failed.retry(reset=True) == Status(phase)
+
+
+def test_failures_are_counted_until_the_phase_succeeds():
+    status = Status(Phase.BURN_IN).fail("a").retry().fail("b")
+    assert status.attempts == 2
+    assert status.retry().advance(Phase.CONFIGURING) == Status(Phase.CONFIGURING)
 
 
 @pytest.mark.parametrize("phase", sorted(set(Phase) - WORKING))
@@ -99,6 +106,9 @@ def test_only_failed_can_retry():
         {"phase": Phase.FAILED, "failed_during": Phase.READY, "reason": "x"},
         {"phase": Phase.FAILED, "failed_during": Phase.BURN_IN, "reason": ""},
         {"phase": Phase.READY, "reason": "x"},
+        {"phase": Phase.FAILED, "failed_during": Phase.BURN_IN, "reason": "x"},
+        {"phase": Phase.READY, "attempts": 1},
+        {"phase": Phase.BURN_IN, "attempts": -1},
     ],
 )
 def test_contradictory_status_is_rejected(fields):

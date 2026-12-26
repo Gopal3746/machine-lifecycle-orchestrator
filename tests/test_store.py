@@ -95,7 +95,7 @@ def test_events_are_append_only(store, path, sql):
 def test_other_schema_version_is_refused(store, path):
     with closing(sqlite3.connect(path)) as db:
         db.execute("PRAGMA user_version = 99")
-    with pytest.raises(StoreError, match="version 99"):
+    with pytest.raises(StoreError, match="version 99 is newer"):
         Store(path)
 
 
@@ -107,7 +107,7 @@ def test_cli_status_and_events(store, path, capsys):
     assert main(["status", "--state", str(path)]) == 0
     out = capsys.readouterr().out
     assert "db-01  pending\n" in out
-    assert "web-01  failed  during=provisioning  reason=no disk\n" in out
+    assert "web-01  failed  during=provisioning  attempts=1  reason=no disk\n" in out
 
     assert main(["events", "--state", str(path), "--machine", "db-01"]) == 0
     (line,) = capsys.readouterr().out.splitlines()

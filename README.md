@@ -52,5 +52,7 @@ triggers reject edits to past events.
 
 Each transition is saved before the next starts. If `apply` crashes, the next
 run resumes the interrupted step, so every driver step must be safe to repeat.
-A failed machine stays failed until retries are added. Machines removed from
+A failed step is retried on later runs with exponential backoff (30 s, then
+60 s), up to 3 attempts per phase. After that the machine waits for a person:
+fix the cause, then run `mlo retry <name>` for a fresh set of attempts. Machines removed from
 the inventory are left alone; set `desired_state: absent` to remove one.

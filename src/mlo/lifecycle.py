@@ -62,27 +62,43 @@ class Status:
     phase: Phase = Phase.PENDING
     failed_during: Phase | None = None
     reason: str | None = None
+    attempts: int = 0  # failures so far in the current phase
 
     def __post_init__(self) -> None:
         # Also guards statuses rebuilt from storage, not just ones made here.
+        if self.attempts < 0:
+            raise ValueError("attempts cannot be negative")
         if self.phase is Phase.FAILED:
             if self.failed_during not in WORKING or not self.reason:
                 raise ValueError("a failed status needs a working phase and a reason")
+            if self.attempts < 1:
+                raise ValueError("a failed status needs at least one attempt")
         elif self.failed_during is not None or self.reason is not None:
             raise ValueError(f"a {self.phase} status cannot carry failure details")
+        elif self.attempts and self.phase not in WORKING:
+            raise ValueError(f"a {self.phase} status cannot carry attempts")
 
     def advance(self, target: Phase) -> "Status":
         if target not in TRANSITIONS[self.phase]:
             raise IllegalTransition(f"{self.phase} -> {target}")
-        return Status(target)
+        return Status(target)  # a new phase starts with no failures
 
     def fail(self, reason: str) -> "Status":
         if self.phase not in WORKING:
             raise IllegalTransition(f"{self.phase} -> {Phase.FAILED}")
-        return Status(Phase.FAILED, failed_during=self.phase, reason=reason)
+        return Status(
+            Phase.FAILED,
+            failed_during=self.phase,
+            reason=reason,
+            attempts=self.attempts + 1,
+        )
 
-    def retry(self) -> "Status":
-        """Resume the phase that failed, never a later one."""
+    def retry(self, reset: bool = False) -> "Status":
+        """Resume the phase that failed, never a later one.
+
+        The failure count carries over so retries can be limited. reset=True
+        starts the count again, for a person who has fixed the cause.
+        """
         if self.failed_during is None:
             raise IllegalTransition(f"cannot retry from {self.phase}")
-        return Status(self.failed_during)
+        return Status(self.failed_during, attempts=0 if reset else self.attempts)

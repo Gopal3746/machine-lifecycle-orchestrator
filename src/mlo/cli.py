@@ -4,13 +4,16 @@ import argparse
 import json
 import sys
 from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
 
 from mlo.driver import FakeDriver
 from mlo.inventory import InventoryError, load_inventory
 from mlo.lifecycle import Phase, Status
-from mlo.reconciler import MachinePlan, apply, plan
+from mlo.reconciler import MachinePlan, RetryPolicy, apply, plan
 from mlo.store import Store, StoreError
+
+DEFAULTS = RetryPolicy()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,6 +26,20 @@ def main(argv: list[str] | None = None) -> int:
     except StoreError as exc:
         print(f"error: {exc}", file=sys.stderr)
     return 1
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _seconds(text: str) -> float:
+    value = float(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("cannot be negative")
+    return value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -56,11 +73,30 @@ def _parser() -> argparse.ArgumentParser:
     )
     apply_cmd.set_defaults(run=_apply)
 
+    retry = commands.add_parser(
+        "retry", help="give a failed machine a fresh set of attempts"
+    )
+    retry.add_argument("name")
+    retry.set_defaults(run=_retry)
+
     for command in (plan_cmd, apply_cmd):
         command.add_argument(
             "--inventory", type=Path, default=Path("inventory/machines")
         )
-    for command in (status, events, plan_cmd, apply_cmd):
+        command.add_argument(
+            "--max-attempts",
+            type=_positive_int,
+            default=DEFAULTS.max_attempts,
+            help="tries per phase before giving up",
+        )
+        command.add_argument(
+            "--retry-delay",
+            type=_seconds,
+            default=DEFAULTS.base.total_seconds(),
+            metavar="SECONDS",
+            help="wait before the first retry; doubles after each failure",
+        )
+    for command in (status, events, plan_cmd, apply_cmd, retry):
         command.add_argument("--state", type=Path, default=Path("var/state.db"))
     return parser
 
@@ -78,7 +114,10 @@ def _status(args: argparse.Namespace) -> int:
         for name, status in store.all().items():
             detail = ""
             if status.failed_during:
-                detail = f"  during={status.failed_during}  reason={status.reason}"
+                detail = (
+                    f"  during={status.failed_during}  attempts={status.attempts}"
+                    f"  reason={status.reason}"
+                )
             print(f"{name}  {status.phase}{detail}")
     return 0
 
@@ -90,20 +129,13 @@ def _events(args: argparse.Namespace) -> int:
     return 0
 
 
-def _open_existing(path: Path) -> Store:
-    # Reading must not create an empty database at a mistyped path.
-    if not path.is_file():
-        raise StoreError(f"{path}: no state recorded yet")
-    return Store(path)
-
-
 def _plan(args: argparse.Namespace) -> int:
     machines = load_inventory(args.inventory)
-    statuses = {}
+    statuses, since = {}, {}
     if args.state.is_file():  # no state yet means every machine is new
         with closing(Store(args.state)) as store:
-            statuses = store.all()
-    plans = plan(machines, statuses)
+            statuses, since = store.all(), store.updated_at()
+    plans = plan(machines, statuses, failed_since=since, policy=_policy(args))
     for p in plans:
         print(_describe(p))
     print(f"{sum(p.changes for p in plans)} machine(s) to change")
@@ -126,7 +158,12 @@ def _apply(args: argparse.Namespace) -> int:
 
     machines = load_inventory(args.inventory)
     with closing(Store(args.state)) as store:
-        plans = plan(machines, store.all())
+        plans = plan(
+            machines,
+            store.all(),
+            failed_since=store.updated_at(),
+            policy=_policy(args),
+        )
         for p in plans:
             if p.note:
                 print(f"{p.name}  {p.note}")
@@ -140,16 +177,44 @@ def _apply(args: argparse.Namespace) -> int:
     return 0
 
 
+def _retry(args: argparse.Namespace) -> int:
+    with closing(_open_existing(args.state)) as store:
+        status = store.get(args.name)
+        if status is None or status.phase is not Phase.FAILED:
+            phase = status.phase if status else "unknown"
+            print(f"error: {args.name} is {phase}, not failed", file=sys.stderr)
+            return 1
+        store.save(args.name, status, status.retry(reset=True), note="manual retry")
+    print(f"{args.name} will resume {status.failed_during} on the next apply")
+    return 0
+
+
+def _open_existing(path: Path) -> Store:
+    # Reading must not create an empty database at a mistyped path.
+    if not path.is_file():
+        raise StoreError(f"{path}: no state recorded yet")
+    return Store(path)
+
+
+def _policy(args: argparse.Namespace) -> RetryPolicy:
+    return RetryPolicy(
+        max_attempts=args.max_attempts, base=timedelta(seconds=args.retry_delay)
+    )
+
+
 def _describe(p: MachinePlan) -> str:
     current = p.current.phase if p.current else "new"
     if p.note:
         return f"{p.name}  {current}  {p.note}"
     if not p.changes:
         return f"{p.name}  {current}  up to date"
-    chain = [f"{current} (resume)" if p.resume else str(current), *p.steps]
-    return f"{p.name}  {' -> '.join(chain)}"
+    if p.retry is not None:
+        start = [str(current), f"{p.current.failed_during} (attempt {p.retry})"]
+    else:
+        start = [f"{current} (resume)" if p.resume else str(current)]
+    return f"{p.name}  {' -> '.join([*start, *p.steps])}"
 
 
-def _print_change(name: str, old: Status | None, new: Status) -> None:
-    detail = f"  ({new.reason})" if new.reason else ""
+def _print_change(name: str, old: Status | None, new: Status, note: str | None):
+    detail = f"  ({note})" if note else ""
     print(f"{name}  {old.phase if old else 'new'} -> {new.phase}{detail}")

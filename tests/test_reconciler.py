@@ -59,11 +59,10 @@ def test_interrupted_phase_is_resumed():
     assert p.resume and p.steps == (Phase.VALIDATING, Phase.READY)
 
 
-def test_failed_machine_is_not_retried():
+def test_failed_machine_with_unknown_failure_time_is_retried_now():
     failed = Status(Phase.BURN_IN).fail("memory errors")
     (p,) = plan(inventory(machine()), {"web-01": failed})
-    assert not p.changes
-    assert p.note == "failed during burn_in: memory errors"
+    assert (p.retry, p.steps) == (2, BUILD[3:])
 
 
 @pytest.mark.parametrize(
