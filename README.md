@@ -56,3 +56,17 @@ A failed step is retried on later runs with exponential backoff (30 s, then
 60 s), up to 3 attempts per phase. After that the machine waits for a person:
 fix the cause, then run `mlo retry <name>` for a fresh set of attempts. Machines removed from
 the inventory are left alone; set `desired_state: absent` to remove one.
+
+## Simulated Redfish BMC
+
+Redfish is the standard REST API for a server's management controller
+(BMC). `mlo bmc-sim` serves one simulated system per inventory machine on
+127.0.0.1, with power actions and a boot override:
+
+    MLO_BMC_PASSWORD=secret mlo bmc-sim --port 8000
+    curl -u admin:secret 127.0.0.1:8000/redfish/v1/Systems/web-01
+    curl -u admin:secret -X POST -H 'Content-Type: application/json' \
+      -d '{"ResetType": "On"}' \
+      127.0.0.1:8000/redfish/v1/Systems/web-01/Actions/ComputerSystem.Reset
+
+State is in memory and resets when the simulator stops.

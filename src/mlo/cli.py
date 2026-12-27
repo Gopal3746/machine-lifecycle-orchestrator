@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from contextlib import closing
 from datetime import timedelta
@@ -11,6 +12,7 @@ from mlo.driver import FakeDriver
 from mlo.inventory import InventoryError, load_inventory
 from mlo.lifecycle import Phase, Status
 from mlo.reconciler import MachinePlan, RetryPolicy, apply, plan
+from mlo.redfish_sim import BMC, make_server
 from mlo.store import Store, StoreError
 
 DEFAULTS = RetryPolicy()
@@ -78,6 +80,23 @@ def _parser() -> argparse.ArgumentParser:
     )
     retry.add_argument("name")
     retry.set_defaults(run=_retry)
+
+    bmc = commands.add_parser(
+        "bmc-sim",
+        help="serve a simulated Redfish BMC for every machine in the inventory",
+        description="Credentials come from MLO_BMC_USER and MLO_BMC_PASSWORD"
+        " (default admin/admin, for local use only).",
+    )
+    bmc.add_argument("--inventory", type=Path, default=Path("inventory/machines"))
+    bmc.add_argument("--port", type=int, default=8000)
+    bmc.add_argument(
+        "--fault",
+        action="append",
+        default=[],
+        metavar="MACHINE",
+        help="make this system's power actions fail with 503 (repeatable)",
+    )
+    bmc.set_defaults(run=_bmc_sim)
 
     for command in (plan_cmd, apply_cmd):
         command.add_argument(
@@ -186,6 +205,30 @@ def _retry(args: argparse.Namespace) -> int:
             return 1
         store.save(args.name, status, status.retry(reset=True), note="manual retry")
     print(f"{args.name} will resume {status.failed_during} on the next apply")
+    return 0
+
+
+def _bmc_sim(args: argparse.Namespace) -> int:
+    machines = load_inventory(args.inventory)
+    try:
+        bmc = BMC(
+            machines.values(),
+            username=os.environ.get("MLO_BMC_USER", "admin"),
+            password=os.environ.get("MLO_BMC_PASSWORD", "admin"),
+            faults=args.fault,
+        )
+    except ValueError as exc:
+        print(f"error: --fault: {exc}", file=sys.stderr)
+        return 2
+    # Loopback only: this has no TLS and default credentials.
+    server = make_server(bmc, "127.0.0.1", args.port, log=True)
+    print(f"Redfish simulator on http://127.0.0.1:{server.server_port}/redfish/v1")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
     return 0
 
 
