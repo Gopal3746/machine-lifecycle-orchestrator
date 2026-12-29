@@ -12,6 +12,7 @@ from mlo.driver import FakeDriver
 from mlo.inventory import InventoryError, load_inventory
 from mlo.lifecycle import Phase, Status
 from mlo.reconciler import MachinePlan, RetryPolicy, apply, plan
+from mlo.redfish import RedfishClient, RedfishDriver
 from mlo.redfish_sim import BMC, make_server
 from mlo.store import Store, StoreError
 
@@ -64,7 +65,13 @@ def _parser() -> argparse.ArgumentParser:
 
     apply_cmd = commands.add_parser("apply", help="make machines match the inventory")
     apply_cmd.add_argument(
-        "--driver", choices=["fake"], default="fake", help="machine backend"
+        "--driver", choices=["fake", "redfish"], default="fake", help="machine backend"
+    )
+    apply_cmd.add_argument(
+        "--bmc-url",
+        default="http://127.0.0.1:8000",
+        help="redfish driver: BMC address (credentials from MLO_BMC_USER and"
+        " MLO_BMC_PASSWORD)",
     )
     apply_cmd.add_argument(
         "--fail",
@@ -169,10 +176,13 @@ def _apply(args: argparse.Namespace) -> int:
             print(f"error: --fail {item}: expected MACHINE:ACTION", file=sys.stderr)
             return 2
         fail.append((name, action))
+    if fail and args.driver != "fake":
+        print("error: --fail works only with --driver fake", file=sys.stderr)
+        return 2
     try:
-        driver = FakeDriver(fail)
+        driver = _driver(args, fail)
     except ValueError as exc:
-        print(f"error: --fail: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr)
         return 2
 
     machines = load_inventory(args.inventory)
@@ -194,6 +204,20 @@ def _apply(args: argparse.Namespace) -> int:
         return 1
     print("all machines match the inventory")
     return 0
+
+
+def _driver(args: argparse.Namespace, fail):
+    if args.driver == "fake":
+        try:
+            return FakeDriver(fail)
+        except ValueError as exc:
+            raise ValueError(f"--fail: {exc}") from None
+    client = RedfishClient(
+        args.bmc_url,
+        os.environ.get("MLO_BMC_USER", "admin"),
+        os.environ.get("MLO_BMC_PASSWORD", "admin"),
+    )
+    return RedfishDriver(client)
 
 
 def _retry(args: argparse.Namespace) -> int:

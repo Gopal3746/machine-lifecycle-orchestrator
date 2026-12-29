@@ -4,8 +4,8 @@ Declare machines as YAML in Git. The orchestrator's job is to make the real
 machines match. Machines are QEMU virtual machines; hardware management is
 simulated.
 
-**Status:** the reconciler runs end to end against a fake driver, which
-records state but creates no real machines yet.
+**Status:** the reconciler provisions through a simulated Redfish BMC. No real
+VMs are created yet, and burn-in and configuration are still simulated.
 
 ## Usage
 
@@ -70,3 +70,12 @@ Redfish is the standard REST API for a server's management controller
       127.0.0.1:8000/redfish/v1/Systems/web-01/Actions/ComputerSystem.Reset
 
 State is in memory and resets when the simulator stops.
+
+With the simulator running, `apply` can provision through it:
+
+    MLO_BMC_PASSWORD=secret mlo apply --driver redfish --bmc-url http://127.0.0.1:8000
+
+The Redfish driver checks each system's CPUs and memory against the inventory,
+sets a one-time network (PXE) boot, powers it on and waits until the BMC
+reports it on; removal powers it off. Burn-in and configuration are still
+simulated.
