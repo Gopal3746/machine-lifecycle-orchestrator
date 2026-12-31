@@ -1,0 +1,16 @@
+# Every machine gets the base role; each also gets the role named in its
+# inventory file (web or db). The orchestrator runs this one host at a time.
+- name: Base configuration
+  hosts: all
+  become: true
+  roles: [base]
+
+- name: Web servers
+  hosts: web
+  become: true
+  roles: [web]
+
+- name: Database servers
+  hosts: db
+  become: true
+  roles: [db]

@@ -1,0 +1,56 @@
+# Ubuntu runs apt in the background after boot, so each apt task waits for
+# its lock instead of failing. Package tasks are tagged so they can be skipped.
+- name: Install base packages
+  ansible.builtin.apt:
+    name: [chrony]
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 300
+  tags: [packages]
+
+- name: Keep time in sync
+  ansible.builtin.service:
+    name: chrony
+    state: started
+    enabled: true
+  tags: [packages]
+
+- name: Harden SSH
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/50-mlo.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by mlo. Local edits are reported as drift and overwritten.
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      X11Forwarding no
+  notify: [Check sshd config, Restart ssh]
+
+- name: Tune the kernel
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/60-mlo.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      vm.swappiness = 10
+  notify: Apply sysctl
+
+- name: Create the machine record directory
+  ansible.builtin.file:
+    path: /etc/mlo
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Record what this machine is
+  ansible.builtin.template:
+    src: node.json.j2
+    dest: /etc/mlo/node.json
+    owner: root
+    group: root
+    mode: "0644"

@@ -1,0 +1,20 @@
+- name: Install nginx
+  ansible.builtin.apt:
+    name: nginx
+    lock_timeout: 300
+  tags: [packages]
+
+- name: Serve a page naming this machine
+  ansible.builtin.template:
+    src: index.html.j2
+    dest: /var/www/html/index.html
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Run nginx
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+  tags: [packages]

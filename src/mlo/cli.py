@@ -8,7 +8,8 @@ from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 
-from mlo.driver import FakeDriver
+from mlo.ansible import AnsibleDriver
+from mlo.driver import DriverError, FakeDriver
 from mlo.guest import GuestDriver
 from mlo.inventory import InventoryError, load_inventory
 from mlo.lifecycle import Phase, Status
@@ -78,8 +79,8 @@ def _parser() -> argparse.ArgumentParser:
     apply_cmd.add_argument(
         "--ssh",
         action="store_true",
-        help="redfish driver: wait for each OS to boot and check it over SSH"
-        " (needs bmc-sim --qemu)",
+        help="redfish driver: wait for each OS to boot, configure it with Ansible"
+        " and check it over SSH (needs bmc-sim --qemu)",
     )
     apply_cmd.add_argument(
         "--var", type=Path, default=Path("var"), help="where the SSH keys are"
@@ -92,6 +93,19 @@ def _parser() -> argparse.ArgumentParser:
         help="fake driver only: make this step fail (repeatable)",
     )
     apply_cmd.set_defaults(run=_apply)
+
+    configure = commands.add_parser(
+        "configure", help="run the Ansible playbook against one machine"
+    )
+    configure.add_argument("name")
+    configure.add_argument(
+        "--check",
+        action="store_true",
+        help="report what would change without changing it (exit 3 if anything)",
+    )
+    configure.add_argument("--inventory", type=Path, default=Path("inventory/machines"))
+    configure.add_argument("--var", type=Path, default=Path("var"))
+    configure.set_defaults(run=_configure)
 
     retry = commands.add_parser(
         "retry", help="give a failed machine a fresh set of attempts"
@@ -248,8 +262,28 @@ def _driver(args: argparse.Namespace, fail):
         os.environ.get("MLO_BMC_USER", "admin"),
         os.environ.get("MLO_BMC_PASSWORD", "admin"),
     )
-    guest = GuestDriver(args.var.resolve() / "ssh") if args.ssh else None
+    guest = None
+    if args.ssh:
+        ssh_dir = args.var.resolve() / "ssh"
+        guest = GuestDriver(ssh_dir, inner=AnsibleDriver(ssh_dir))
     return RedfishDriver(client, os=guest)
+
+
+def _configure(args: argparse.Namespace) -> int:
+    machines = load_inventory(args.inventory)
+    if args.name not in machines:
+        print(f"error: {args.name} is not in the inventory", file=sys.stderr)
+        return 1
+    driver = AnsibleDriver(args.var.resolve() / "ssh")
+    try:
+        result = driver.run(machines[args.name], check=args.check)
+    except DriverError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(result.output.rstrip())
+    r = result.recap
+    print(f"{args.name}: ok={r.ok} changed={r.changed}")
+    return 3 if args.check and r.changed else 0
 
 
 def _retry(args: argparse.Namespace) -> int:

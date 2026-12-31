@@ -1,0 +1,14 @@
+# Handlers run in the order listed here, so a bad sshd config fails the play
+# before ssh is restarted with it.
+- name: Check sshd config
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false
+
+- name: Restart ssh
+  ansible.builtin.service:
+    name: ssh
+    state: restarted
+
+- name: Apply sysctl
+  ansible.builtin.command: sysctl --system
+  changed_when: true

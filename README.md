@@ -5,7 +5,7 @@ machines match. Machines are QEMU virtual machines; hardware management is
 simulated.
 
 **Status:** the reconciler provisions real QEMU VMs through a simulated
-Redfish BMC. Burn-in and configuration are still simulated.
+Redfish BMC and configures them with Ansible. Burn-in is still simulated.
 
 ## Usage
 
@@ -98,7 +98,7 @@ your CPU (arm64 on Apple Silicon).
     mlo apply --driver redfish --ssh
 
 `--ssh` makes provisioning wait until each VM's OS is up and cloud-init has
-finished, and makes validation sign in over SSH. Each VM is reachable only from
+finished, configures it with Ansible, and makes validation sign in over SSH. Each VM is reachable only from
 this computer, on its inventory `ssh_port`:
 
     ssh -i var/ssh/id_ed25519 -o UserKnownHostsFile=var/ssh/known_hosts \
@@ -112,3 +112,15 @@ To check QEMU works on your machine on its own:
 
     MLO_QEMU_IMAGE=$HOME/vm-images/noble-server-cloudimg-arm64.img \
         python -m pytest tests/test_qemu_real.py -v
+
+## Configuration with Ansible
+
+`ansible/site.yml` gives every machine the `base` role (time sync, SSH
+hardening, a kernel setting, and `/etc/mlo/node.json` recording its name and
+role), plus the role named in its inventory file: `web` (nginx) or `db`
+(PostgreSQL). The orchestrator runs it one machine at a time during the
+`configuring` phase. Every task is idempotent: a second run reports
+`changed=0`.
+
+    mlo configure web-01            # run the playbook against one VM
+    mlo configure web-01 --check    # what would change; exit 3 if anything
