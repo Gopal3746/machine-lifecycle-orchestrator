@@ -1,8 +1,8 @@
 """A Redfish client, and a driver that controls machine power through it.
 
 The driver owns what a BMC can do: check the hardware, boot from the network
-once, power on, power off. Burn-in and configuration happen inside the OS, so
-they are handed to another driver (still the fake one until later commits).
+once, power on, power off. Everything inside the OS (waiting for it to boot,
+burn-in, configuration) is handed to another driver.
 """
 
 import base64
@@ -100,11 +100,11 @@ class RedfishDriver:
     def provision(self, machine: Machine) -> None:
         system = self.client.system(machine.name)
         _check_hardware(machine, system)
-        if system.get("PowerState") == "On":
-            return  # an earlier attempt got this far
-        self.client.set_boot_override(system, "Pxe", "Once")  # install over the network
-        self.client.reset(system, "On")
-        self._wait(machine.name, "On")
+        if system.get("PowerState") != "On":  # else an earlier attempt got this far
+            self.client.set_boot_override(system, "Pxe", "Once")  # reinstall the OS
+            self.client.reset(system, "On")
+            self._wait(machine.name, "On")
+        self.os.provision(machine)  # e.g. wait until the OS has booted
 
     def burn_in(self, machine: Machine) -> None:
         self.os.burn_in(machine)

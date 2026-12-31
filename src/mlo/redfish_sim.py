@@ -14,8 +14,8 @@ import binascii
 import hmac
 import json
 import threading
-from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Protocol
 
 from mlo.inventory import Machine
 
@@ -42,35 +42,71 @@ class RedfishError(Exception):
         }
 
 
-@dataclass
+class PowerBackend(Protocol):
+    """Something that really runs the machine, such as QemuBackend."""
+
+    def start(self, machine: Machine, fresh: bool) -> None: ...
+    def stop(self, machine: Machine, graceful: bool) -> None: ...
+    def is_running(self, machine: Machine) -> bool: ...
+
+
 class SimulatedSystem:
-    machine: Machine
-    power: str = "Off"
-    boot_target: str = "None"
-    boot_enabled: str = "Disabled"
-    last_boot_source: str | None = None
-    boots: int = 0
+    """One system's BMC. With a backend, power state is the backend's real state."""
+
+    def __init__(self, machine: Machine, backend: PowerBackend | None = None):
+        self.machine, self.backend = machine, backend
+        self._power = "Off"
+        self.boot_target, self.boot_enabled = "None", "Disabled"
+        self.last_boot_source: str | None = None
+        self.boots = 0
+
+    @property
+    def power(self) -> str:
+        if self.backend is None:
+            return self._power
+        # Ask every time: a VM can crash or be killed without the BMC's help.
+        return "On" if self.backend.is_running(self.machine) else "Off"
+
+    @power.setter
+    def power(self, value: str) -> None:
+        self._power = value
 
     def reset(self, reset_type: str) -> None:
         if reset_type == "On":
             if self.power == "Off":  # already on: nothing to do, not an error
                 self._boot()
         elif reset_type in ("ForceOff", "GracefulShutdown"):
-            self.power = "Off"
+            self._power_off(graceful=reset_type == "GracefulShutdown")
         elif self.power == "Off":  # ForceRestart
             raise RedfishError(
                 409, "GeneralError", "cannot restart a system that is off"
             )
         else:
+            self._power_off(graceful=False)
             self._boot()
 
+    def _power_off(self, graceful: bool) -> None:
+        if self.backend is not None:
+            self._call(self.backend.stop, self.machine, graceful)
+        self._power = "Off"
+
     def _boot(self) -> None:
-        self.power = "On"
-        self.boots += 1
         overridden = self.boot_enabled != "Disabled" and self.boot_target != "None"
-        self.last_boot_source = self.boot_target if overridden else "Hdd"
+        source = self.boot_target if overridden else "Hdd"
+        if self.backend is not None:
+            # A network (PXE) boot is how a real machine gets a fresh OS install.
+            self._call(self.backend.start, self.machine, source == "Pxe")
+        self._power = "On"
+        self.boots += 1
+        self.last_boot_source = source
         if self.boot_enabled == "Once":  # a one-time override is used up
             self.boot_enabled, self.boot_target = "Disabled", "None"
+
+    def _call(self, action, *args) -> None:
+        try:
+            action(*args)
+        except (OSError, RuntimeError) as exc:
+            raise RedfishError(500, "GeneralError", str(exc)) from None
 
     def resource(self) -> dict:
         hw, uri = self.machine.hardware, f"{ROOT}/Systems/{self.machine.name}"
@@ -104,8 +140,8 @@ class BMC:
     faults: names of systems whose actions fail with 503, for testing retries.
     """
 
-    def __init__(self, machines, username: str, password: str, faults=()):
-        self.systems = {m.name: SimulatedSystem(m) for m in machines}
+    def __init__(self, machines, username: str, password: str, faults=(), backend=None):
+        self.systems = {m.name: SimulatedSystem(m, backend) for m in machines}
         unknown = set(faults) - self.systems.keys()
         if unknown:
             raise ValueError(f"unknown system(s): {', '.join(sorted(unknown))}")

@@ -9,8 +9,10 @@ from datetime import timedelta
 from pathlib import Path
 
 from mlo.driver import FakeDriver
+from mlo.guest import GuestDriver
 from mlo.inventory import InventoryError, load_inventory
 from mlo.lifecycle import Phase, Status
+from mlo.qemu import QemuBackend, QemuConfig, QemuError
 from mlo.reconciler import MachinePlan, RetryPolicy, apply, plan
 from mlo.redfish import RedfishClient, RedfishDriver
 from mlo.redfish_sim import BMC, make_server
@@ -74,6 +76,15 @@ def _parser() -> argparse.ArgumentParser:
         " MLO_BMC_PASSWORD)",
     )
     apply_cmd.add_argument(
+        "--ssh",
+        action="store_true",
+        help="redfish driver: wait for each OS to boot and check it over SSH"
+        " (needs bmc-sim --qemu)",
+    )
+    apply_cmd.add_argument(
+        "--var", type=Path, default=Path("var"), help="where the SSH keys are"
+    )
+    apply_cmd.add_argument(
         "--fail",
         action="append",
         default=[],
@@ -103,6 +114,23 @@ def _parser() -> argparse.ArgumentParser:
         metavar="MACHINE",
         help="make this system's power actions fail with 503 (repeatable)",
     )
+    bmc.add_argument(
+        "--qemu",
+        action="store_true",
+        help="back each system with a real QEMU VM instead of a pretend one",
+    )
+    bmc.add_argument(
+        "--image",
+        type=Path,
+        default=os.environ.get("MLO_QEMU_IMAGE"),
+        help="--qemu: Ubuntu cloud image to install (default: $MLO_QEMU_IMAGE)",
+    )
+    bmc.add_argument(
+        "--keep-vms",
+        action="store_true",
+        help="--qemu: leave VMs running when the simulator stops",
+    )
+    bmc.add_argument("--var", type=Path, default=Path("var"), help="VM and key files")
     bmc.set_defaults(run=_bmc_sim)
 
     for command in (plan_cmd, apply_cmd):
@@ -176,6 +204,9 @@ def _apply(args: argparse.Namespace) -> int:
             print(f"error: --fail {item}: expected MACHINE:ACTION", file=sys.stderr)
             return 2
         fail.append((name, action))
+    if args.ssh and args.driver != "redfish":
+        print("error: --ssh works only with --driver redfish", file=sys.stderr)
+        return 2
     if fail and args.driver != "fake":
         print("error: --fail works only with --driver fake", file=sys.stderr)
         return 2
@@ -217,7 +248,8 @@ def _driver(args: argparse.Namespace, fail):
         os.environ.get("MLO_BMC_USER", "admin"),
         os.environ.get("MLO_BMC_PASSWORD", "admin"),
     )
-    return RedfishDriver(client)
+    guest = GuestDriver(args.var.resolve() / "ssh") if args.ssh else None
+    return RedfishDriver(client, os=guest)
 
 
 def _retry(args: argparse.Namespace) -> int:
@@ -234,12 +266,23 @@ def _retry(args: argparse.Namespace) -> int:
 
 def _bmc_sim(args: argparse.Namespace) -> int:
     machines = load_inventory(args.inventory)
+    backend = None
+    if args.qemu:
+        if args.image is None:
+            print("error: --qemu needs --image or MLO_QEMU_IMAGE", file=sys.stderr)
+            return 2
+        try:
+            backend = QemuBackend(args.var, QemuConfig.for_host(args.image))
+        except QemuError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     try:
         bmc = BMC(
             machines.values(),
             username=os.environ.get("MLO_BMC_USER", "admin"),
             password=os.environ.get("MLO_BMC_PASSWORD", "admin"),
             faults=args.fault,
+            backend=backend,
         )
     except ValueError as exc:
         print(f"error: --fault: {exc}", file=sys.stderr)
@@ -253,6 +296,11 @@ def _bmc_sim(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
+        if backend is not None and not args.keep_vms:
+            for system in bmc.systems.values():
+                if system.power == "On":
+                    print(f"stopping {system.machine.name}")
+                    backend.stop(system.machine, graceful=False)
     return 0
 
 

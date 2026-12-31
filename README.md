@@ -4,8 +4,8 @@ Declare machines as YAML in Git. The orchestrator's job is to make the real
 machines match. Machines are QEMU virtual machines; hardware management is
 simulated.
 
-**Status:** the reconciler provisions through a simulated Redfish BMC. No real
-VMs are created yet, and burn-in and configuration are still simulated.
+**Status:** the reconciler provisions real QEMU VMs through a simulated
+Redfish BMC. Burn-in and configuration are still simulated.
 
 ## Usage
 
@@ -79,3 +79,36 @@ The Redfish driver checks each system's CPUs and memory against the inventory,
 sets a one-time network (PXE) boot, powers it on and waits until the BMC
 reports it on; removal powers it off. Burn-in and configuration are still
 simulated.
+
+## Real VMs with QEMU
+
+With `--qemu`, each simulated BMC controls a real QEMU VM, so a power-on
+boots one and a power-off stops it. A one-time network (PXE) boot means
+"reinstall": the VM gets a fresh copy-on-write disk on the cloud image and a
+new cloud-init seed. Needs `brew install qemu` and an Ubuntu cloud image for
+your CPU (arm64 on Apple Silicon).
+
+    # terminal 1
+    export MLO_BMC_PASSWORD=secret
+    export MLO_QEMU_IMAGE=$HOME/vm-images/noble-server-cloudimg-arm64.img
+    mlo bmc-sim --qemu
+
+    # terminal 2
+    export MLO_BMC_PASSWORD=secret
+    mlo apply --driver redfish --ssh
+
+`--ssh` makes provisioning wait until each VM's OS is up and cloud-init has
+finished, and makes validation sign in over SSH. Each VM is reachable only from
+this computer, on its inventory `ssh_port`:
+
+    ssh -i var/ssh/id_ed25519 -o UserKnownHostsFile=var/ssh/known_hosts \
+        -p 2201 mlo@127.0.0.1
+
+The VM's SSH host key is generated before it boots and pinned in
+`var/ssh/known_hosts`, so SSH can tell it is talking to the right VM.
+Stopping the simulator stops its VMs unless you pass `--keep-vms`.
+
+To check QEMU works on your machine on its own:
+
+    MLO_QEMU_IMAGE=$HOME/vm-images/noble-server-cloudimg-arm64.img \
+        python -m pytest tests/test_qemu_real.py -v
