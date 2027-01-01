@@ -50,6 +50,14 @@ def test_configuration_is_idempotent(tmp_path):
         assert first.recap.changed > 0
         assert ansible.run(vm).recap.changed == 0, "second run changed something"
         assert ansible.run(vm, check=True).recap.changed == 0
+        assert ansible.inspect(vm) == []
+
+        # Change a managed file by hand: check mode must notice.
+        guest.ssh(vm, "echo 'vm.swappiness = 60' | sudo tee /etc/sysctl.d/60-mlo.conf")
+        (finding,) = ansible.inspect(vm)
+        assert finding.kind == "config"
+        ansible.run(vm)
+        assert ansible.inspect(vm) == []
 
         page = guest.ssh(vm, "curl -s http://127.0.0.1/").stdout
         assert "web-01 (web) is managed by mlo" in page

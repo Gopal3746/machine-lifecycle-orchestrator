@@ -124,3 +124,26 @@ role), plus the role named in its inventory file: `web` (nginx) or `db`
 
     mlo configure web-01            # run the playbook against one VM
     mlo configure web-01 --check    # what would change; exit 3 if anything
+
+## Drift detection
+
+A `ready` machine is not assumed to stay that way. Before planning, `plan`
+and `apply` inspect each one through its driver:
+
+| Finding | Detected by | Repair |
+|---|---|---|
+| powered off (a crash, or stopped by hand) | Redfish `PowerState` | `configuring`: boot from its own disk, wait for the OS, re-run Ansible |
+| configuration changed | Ansible check mode reports `changed > 0` | `configuring`: re-run Ansible |
+| hardware differs from the inventory | Redfish CPU and memory | `validating`: fails, because software cannot fix it |
+| BMC or SSH unreachable | the request fails | `validating`: fails until it can be reached again |
+
+Repairs never repeat burn-in, never reinstall a machine, and record the
+reason on the audit event that leaves `ready`. Failed repairs go through the
+usual retries. A failed validation is retried from `configuring`, since
+checking again cannot fix what it found but re-applying can (for example,
+powering a machine back on after a BMC outage). The two phases share one
+attempt budget, so that loop still stops at the retry limit.
+
+    mlo plan --driver redfish --ssh                      # shows drift and repairs
+    mlo plan --driver redfish --ssh --detailed-exitcode  # exit 2 if anything to do
+    mlo plan --drift web-01:config                       # fake driver: pretend

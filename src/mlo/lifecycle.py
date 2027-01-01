@@ -81,6 +81,9 @@ class Status:
     def advance(self, target: Phase) -> "Status":
         if target not in TRANSITIONS[self.phase]:
             raise IllegalTransition(f"{self.phase} -> {target}")
+        if self.phase is Phase.CONFIGURING and target is Phase.VALIDATING:
+            # Configuring and validating share one retry budget (see retry()).
+            return Status(target, attempts=self.attempts)
         return Status(target)  # a new phase starts with no failures
 
     def fail(self, reason: str) -> "Status":
@@ -96,9 +99,17 @@ class Status:
     def retry(self, reset: bool = False) -> "Status":
         """Resume the phase that failed, never a later one.
 
+        A failed validation resumes at configuring instead: checking again
+        cannot fix what it found (a machine that is off, a setting that
+        changed), but re-applying the configuration can. Because the two
+        share one failure count, that loop still stops at the retry limit.
+
         The failure count carries over so retries can be limited. reset=True
         starts the count again, for a person who has fixed the cause.
         """
         if self.failed_during is None:
             raise IllegalTransition(f"cannot retry from {self.phase}")
-        return Status(self.failed_during, attempts=0 if reset else self.attempts)
+        phase = self.failed_during
+        if phase is Phase.VALIDATING:
+            phase = Phase.CONFIGURING
+        return Status(phase, attempts=0 if reset else self.attempts)

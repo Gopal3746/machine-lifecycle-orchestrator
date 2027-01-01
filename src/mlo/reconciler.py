@@ -5,13 +5,17 @@ carries a plan out one transition at a time, saving each before moving on.
 
 A working phase means "entered, work not yet confirmed done". So a machine
 left in one by a crash is resumed by running that phase's work again.
+
+A ready machine is not trusted to stay ready: inspect() asks the driver
+whether it still matches, and plan() sends any that drifted back through
+configuring or validating. Burn-in is never repeated on a machine in use.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from mlo.driver import Driver, DriverError
+from mlo.driver import Driver, DriverError, Finding
 from mlo.inventory import DesiredState, Machine
 from mlo.lifecycle import WORKING, Phase, Status
 from mlo.store import Store
@@ -64,10 +68,33 @@ class MachinePlan:
     retry: int | None = None  # leave FAILED and make this attempt, then go on
     steps: tuple[Phase, ...] = ()  # phases to enter, in order
     note: str | None = None  # why nothing will happen
+    drift: tuple[str, ...] = ()  # why a ready machine is being repaired
 
     @property
     def changes(self) -> bool:
         return self.resume or self.retry is not None or bool(self.steps)
+
+
+def inspect(
+    machines: dict[str, Machine], statuses: dict[str, Status], driver: Driver
+) -> dict[str, list[Finding]]:
+    """Ask the driver about every machine that is ready and meant to stay so."""
+    findings = {}
+    for name, status in sorted(statuses.items()):
+        machine = machines.get(name)
+        if (
+            machine is None
+            or machine.desired_state is not DesiredState.READY
+            or status.phase is not Phase.READY
+        ):
+            continue
+        try:
+            found = driver.inspect(machine)
+        except DriverError as exc:
+            found = [Finding("unreachable", str(exc), Phase.VALIDATING)]
+        if found:
+            findings[name] = found
+    return findings
 
 
 def plan(
@@ -77,9 +104,14 @@ def plan(
     failed_since: dict[str, datetime] | None = None,
     now: datetime | None = None,
     policy: RetryPolicy = RetryPolicy(),
+    findings: dict[str, list[Finding]] | None = None,
 ) -> list[MachinePlan]:
-    """failed_since gives when each failure happened; missing means retry now."""
+    """failed_since gives when each failure happened; missing means retry now.
+
+    findings comes from inspect(); a ready machine without any is up to date.
+    """
     failed_since = failed_since or {}
+    findings = findings or {}
     now = now or datetime.now(UTC)
     plans = []
     for name in sorted(machines.keys() | statuses.keys()):
@@ -89,8 +121,20 @@ def plan(
                 note = "not in inventory; left alone (set desired_state: absent)"
                 plans.append(MachinePlan(name, None, status, note=note))
             continue
-        plans.append(_plan_one(machine, status, failed_since.get(name), now, policy))
+        p = _plan_one(machine, status, failed_since.get(name), now, policy)
+        if p.current == Status(Phase.READY) and findings.get(name):
+            p = _repair(p, findings[name])
+        plans.append(p)
     return plans
+
+
+def _repair(p: MachinePlan, found: list[Finding]) -> MachinePlan:
+    # Re-applying the configuration covers everything re-checking does.
+    configure = any(f.repair is Phase.CONFIGURING for f in found)
+    start = Phase.CONFIGURING if configure else Phase.VALIDATING
+    steps = BUILD[BUILD.index(start) :]
+    drift = tuple(f"{f.kind}: {f.detail}" for f in found)
+    return MachinePlan(p.name, p.machine, p.current, steps=steps, drift=drift)
 
 
 def _plan_one(machine, status, failed_at, now, policy) -> MachinePlan:
@@ -122,7 +166,7 @@ def _plan_one(machine, status, failed_at, now, policy) -> MachinePlan:
                 note=f"{failure}; attempt {status.attempts + 1} of"
                 f" {policy.max_attempts} at {due:%H:%M:%S} UTC"
             )
-        return make(retry=status.attempts + 1, steps=_after(status.failed_during))
+        return make(retry=status.attempts + 1, steps=_after(status.retry().phase))
     return make(resume=phase in WORKING, steps=_after(phase))
 
 
@@ -157,12 +201,15 @@ def _apply_one(p: MachinePlan, store: Store, driver: Driver, report: Report):
     for target in p.steps:
         if status is not None and status.phase is Phase.FAILED:
             break
+        note = None
         if status is None:
             new = store.create(p.name)
         else:
             new = status.advance(target)
-            store.save(p.name, status, new)
-        report(p.name, status, new, None)
+            if status.phase is Phase.READY and p.drift:
+                note = "drift: " + "; ".join(p.drift)  # why it left ready
+            store.save(p.name, status, new, note=note)
+        report(p.name, status, new, note)
         status = new
         if target in WORKING:
             status = _work(p, status, store, driver, report)

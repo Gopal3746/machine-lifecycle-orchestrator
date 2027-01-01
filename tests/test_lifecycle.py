@@ -78,8 +78,19 @@ def test_retry_resumes_the_phase_that_failed(phase):
     failed = Status(phase).fail("timed out")
     assert (failed.phase, failed.failed_during) == (Phase.FAILED, phase)
     assert (failed.reason, failed.attempts) == ("timed out", 1)
-    assert failed.retry() == Status(phase, attempts=1)
-    assert failed.retry(reset=True) == Status(phase)
+    resumes = Phase.CONFIGURING if phase is Phase.VALIDATING else phase
+    assert failed.retry() == Status(resumes, attempts=1)
+    assert failed.retry(reset=True) == Status(resumes)
+
+
+def test_configure_and_validate_share_one_retry_budget():
+    status = Status(Phase.VALIDATING).fail("power is Off")
+    for _ in range(2):
+        status = status.retry().advance(Phase.VALIDATING).fail("power is Off")
+    assert status.attempts == 3  # not reset by passing through configuring
+    assert status.retry().advance(Phase.VALIDATING).advance(Phase.READY) == Status(
+        Phase.READY
+    )
 
 
 def test_failures_are_counted_until_the_phase_succeeds():

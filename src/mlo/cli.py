@@ -14,7 +14,7 @@ from mlo.guest import GuestDriver
 from mlo.inventory import InventoryError, load_inventory
 from mlo.lifecycle import Phase, Status
 from mlo.qemu import QemuBackend, QemuConfig, QemuError
-from mlo.reconciler import MachinePlan, RetryPolicy, apply, plan
+from mlo.reconciler import MachinePlan, RetryPolicy, apply, inspect, plan
 from mlo.redfish import RedfishClient, RedfishDriver
 from mlo.redfish_sim import BMC, make_server
 from mlo.store import Store, StoreError
@@ -63,28 +63,17 @@ def _parser() -> argparse.ArgumentParser:
     events.add_argument("--machine", help="only this machine")
     events.set_defaults(run=_events)
 
-    plan_cmd = commands.add_parser("plan", help="show what apply would change")
+    plan_cmd = commands.add_parser(
+        "plan", help="inspect ready machines and show what apply would change"
+    )
+    plan_cmd.add_argument(
+        "--detailed-exitcode",
+        action="store_true",
+        help="exit 2 if anything would change (for CI)",
+    )
     plan_cmd.set_defaults(run=_plan)
 
     apply_cmd = commands.add_parser("apply", help="make machines match the inventory")
-    apply_cmd.add_argument(
-        "--driver", choices=["fake", "redfish"], default="fake", help="machine backend"
-    )
-    apply_cmd.add_argument(
-        "--bmc-url",
-        default="http://127.0.0.1:8000",
-        help="redfish driver: BMC address (credentials from MLO_BMC_USER and"
-        " MLO_BMC_PASSWORD)",
-    )
-    apply_cmd.add_argument(
-        "--ssh",
-        action="store_true",
-        help="redfish driver: wait for each OS to boot, configure it with Ansible"
-        " and check it over SSH (needs bmc-sim --qemu)",
-    )
-    apply_cmd.add_argument(
-        "--var", type=Path, default=Path("var"), help="where the SSH keys are"
-    )
     apply_cmd.add_argument(
         "--fail",
         action="append",
@@ -149,6 +138,34 @@ def _parser() -> argparse.ArgumentParser:
 
     for command in (plan_cmd, apply_cmd):
         command.add_argument(
+            "--driver",
+            choices=["fake", "redfish"],
+            default="fake",
+            help="machine backend",
+        )
+        command.add_argument(
+            "--bmc-url",
+            default="http://127.0.0.1:8000",
+            help="redfish driver: BMC address (credentials from MLO_BMC_USER and"
+            " MLO_BMC_PASSWORD)",
+        )
+        command.add_argument(
+            "--ssh",
+            action="store_true",
+            help="redfish driver: wait for each OS to boot, configure it with"
+            " Ansible and check it over SSH (needs bmc-sim --qemu)",
+        )
+        command.add_argument(
+            "--var", type=Path, default=Path("var"), help="where the SSH keys are"
+        )
+        command.add_argument(
+            "--drift",
+            action="append",
+            default=[],
+            metavar="MACHINE:KIND",
+            help="fake driver only: report this drift (power, config, hardware)",
+        )
+        command.add_argument(
             "--inventory", type=Path, default=Path("inventory/machines")
         )
         command.add_argument(
@@ -198,45 +215,46 @@ def _events(args: argparse.Namespace) -> int:
 
 
 def _plan(args: argparse.Namespace) -> int:
+    driver = _driver(args)
+    if driver is None:
+        return 2
     machines = load_inventory(args.inventory)
     statuses, since = {}, {}
     if args.state.is_file():  # no state yet means every machine is new
         with closing(Store(args.state)) as store:
             statuses, since = store.all(), store.updated_at()
-    plans = plan(machines, statuses, failed_since=since, policy=_policy(args))
+    plans = plan(
+        machines,
+        statuses,
+        failed_since=since,
+        policy=_policy(args),
+        findings=inspect(machines, statuses, driver),
+    )
     for p in plans:
         print(_describe(p))
-    print(f"{sum(p.changes for p in plans)} machine(s) to change")
-    return 0
+    changes = sum(p.changes for p in plans)
+    print(f"{changes} machine(s) to change")
+    # A failed machine waiting for a retry is not a change, but it is not in
+    # the state the inventory asks for either.
+    failed = sum(1 for p in plans if p.current and p.current.phase is Phase.FAILED)
+    if failed:
+        print(f"{failed} machine(s) failed")
+    return 2 if args.detailed_exitcode and (changes or failed) else 0
 
 
 def _apply(args: argparse.Namespace) -> int:
-    fail = []
-    for item in args.fail:
-        name, sep, action = item.partition(":")
-        if not sep:
-            print(f"error: --fail {item}: expected MACHINE:ACTION", file=sys.stderr)
-            return 2
-        fail.append((name, action))
-    if args.ssh and args.driver != "redfish":
-        print("error: --ssh works only with --driver redfish", file=sys.stderr)
+    driver = _driver(args)
+    if driver is None:
         return 2
-    if fail and args.driver != "fake":
-        print("error: --fail works only with --driver fake", file=sys.stderr)
-        return 2
-    try:
-        driver = _driver(args, fail)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-
     machines = load_inventory(args.inventory)
     with closing(Store(args.state)) as store:
+        statuses = store.all()
         plans = plan(
             machines,
-            store.all(),
+            statuses,
             failed_since=store.updated_at(),
             policy=_policy(args),
+            findings=inspect(machines, statuses, driver),
         )
         for p in plans:
             if p.note:
@@ -251,17 +269,43 @@ def _apply(args: argparse.Namespace) -> int:
     return 0
 
 
-def _driver(args: argparse.Namespace, fail):
-    if args.driver == "fake":
-        try:
-            return FakeDriver(fail)
-        except ValueError as exc:
-            raise ValueError(f"--fail: {exc}") from None
-    client = RedfishClient(
-        args.bmc_url,
-        os.environ.get("MLO_BMC_USER", "admin"),
-        os.environ.get("MLO_BMC_PASSWORD", "admin"),
-    )
+def _pairs(flag: str, items: list[str]) -> list[tuple[str, str]]:
+    pairs = []
+    for item in items:
+        name, sep, value = item.partition(":")
+        if not sep:
+            raise ValueError(f"{flag} {item}: expected MACHINE:{flag[2:].upper()}")
+        pairs.append((name, value))
+    return pairs
+
+
+def _driver(args: argparse.Namespace):
+    """Build the driver the flags ask for, or print why not and return None."""
+    fail = getattr(args, "fail", [])
+    try:
+        if args.ssh and args.driver != "redfish":
+            raise ValueError("--ssh works only with --driver redfish")
+        for flag, items in (("--fail", fail), ("--drift", args.drift)):
+            if items and args.driver != "fake":
+                raise ValueError(f"{flag} works only with --driver fake")
+        if args.driver == "fake":
+            fail_pairs, drift_pairs = (
+                _pairs("--fail", fail),
+                _pairs("--drift", args.drift),
+            )
+            try:
+                return FakeDriver(fail_pairs, drift_pairs)
+            except ValueError as exc:
+                flag = "--fail" if "action" in str(exc) else "--drift"
+                raise ValueError(f"{flag}: {exc}") from None
+        client = RedfishClient(
+            args.bmc_url,
+            os.environ.get("MLO_BMC_USER", "admin"),
+            os.environ.get("MLO_BMC_PASSWORD", "admin"),
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
     guest = None
     if args.ssh:
         ssh_dir = args.var.resolve() / "ssh"
@@ -294,7 +338,7 @@ def _retry(args: argparse.Namespace) -> int:
             print(f"error: {args.name} is {phase}, not failed", file=sys.stderr)
             return 1
         store.save(args.name, status, status.retry(reset=True), note="manual retry")
-    print(f"{args.name} will resume {status.failed_during} on the next apply")
+    print(f"{args.name} will resume {status.retry().phase} on the next apply")
     return 0
 
 
@@ -358,10 +402,11 @@ def _describe(p: MachinePlan) -> str:
     if not p.changes:
         return f"{p.name}  {current}  up to date"
     if p.retry is not None:
-        start = [str(current), f"{p.current.failed_during} (attempt {p.retry})"]
+        start = [str(current), f"{p.current.retry().phase} (attempt {p.retry})"]
     else:
         start = [f"{current} (resume)" if p.resume else str(current)]
-    return f"{p.name}  {' -> '.join([*start, *p.steps])}"
+    line = f"{p.name}  {' -> '.join([*start, *p.steps])}"
+    return line + (f"  [drift: {'; '.join(p.drift)}]" if p.drift else "")
 
 
 def _print_change(name: str, old: Status | None, new: Status, note: str | None):

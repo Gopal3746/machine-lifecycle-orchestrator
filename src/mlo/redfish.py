@@ -12,8 +12,9 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 
-from mlo.driver import Driver, DriverError, FakeDriver
+from mlo.driver import Driver, DriverError, FakeDriver, Finding
 from mlo.inventory import Machine
+from mlo.lifecycle import Phase
 
 SYSTEMS = "/redfish/v1/Systems"
 
@@ -110,10 +111,19 @@ class RedfishDriver:
         self.os.burn_in(machine)
 
     def configure(self, machine: Machine) -> None:
+        system = self.client.system(machine.name)
+        if system.get("PowerState") != "On":
+            # Found off (e.g. after a crash): boot the installed OS from its own
+            # disk. Never PXE here, which would wipe it.
+            self.client.set_boot_override(system, "None", "Disabled")
+            self.client.reset(system, "On")
+            self._wait(machine.name, "On")
+            self.os.provision(machine)  # wait for the OS to come back up
         self.os.configure(machine)
 
     def validate(self, machine: Machine) -> None:
         system = self.client.system(machine.name)
+        _check_hardware(machine, system)
         if system.get("PowerState") != "On":
             raise DriverError(f"power is {system.get('PowerState')}, expected On")
         health = system.get("Status", {}).get("Health")
@@ -127,6 +137,22 @@ class RedfishDriver:
             self.client.reset(system, "ForceOff")
             self._wait(machine.name, "Off")
         self.os.decommission(machine)
+
+    def inspect(self, machine: Machine) -> list[Finding]:
+        try:
+            system = self.client.system(machine.name)
+        except DriverError as exc:
+            return [Finding("unreachable", str(exc), Phase.VALIDATING)]
+        findings = []
+        try:
+            _check_hardware(machine, system)
+        except DriverError as exc:
+            findings.append(Finding("hardware", str(exc), Phase.VALIDATING))
+        if system.get("PowerState") != "On":
+            power = system.get("PowerState")
+            findings.append(Finding("power", f"power is {power}", Phase.CONFIGURING))
+            return findings  # nothing inside a machine that is off can be checked
+        return findings + self.os.inspect(machine)
 
     def _wait(self, name: str, want: str) -> None:
         """Real BMCs change power state asynchronously, so poll until it lands."""

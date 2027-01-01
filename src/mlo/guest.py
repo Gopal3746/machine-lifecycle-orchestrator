@@ -11,8 +11,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from mlo import cloudinit
-from mlo.driver import Driver, DriverError, FakeDriver
+from mlo.driver import Driver, DriverError, FakeDriver, Finding
 from mlo.inventory import Machine
+from mlo.lifecycle import Phase
 
 SSH_FAILED = 255  # ssh's own exit code when it cannot connect or sign in
 
@@ -93,3 +94,13 @@ class GuestDriver:
 
     def decommission(self, machine: Machine) -> None:
         self.inner.decommission(machine)
+
+    def inspect(self, machine: Machine) -> list[Finding]:
+        try:
+            result = self.ssh(machine, "true", timeout=30)
+        except subprocess.TimeoutExpired:
+            return [Finding("ssh", "SSH timed out", Phase.VALIDATING)]
+        if result.returncode != 0:
+            detail = result.stderr.strip() or "SSH failed"
+            return [Finding("ssh", detail, Phase.VALIDATING)]
+        return self.inner.inspect(machine)

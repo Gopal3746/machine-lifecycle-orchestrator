@@ -19,8 +19,9 @@ from pathlib import Path
 import yaml
 
 from mlo import cloudinit
-from mlo.driver import Driver, DriverError, FakeDriver
+from mlo.driver import Driver, DriverError, FakeDriver, Finding
 from mlo.inventory import Machine
+from mlo.lifecycle import Phase
 
 PLAYBOOK_DIR = Path(__file__).resolve().parents[2] / "ansible"
 
@@ -151,6 +152,18 @@ class AnsibleDriver:
 
     def decommission(self, machine: Machine) -> None:
         self.inner.decommission(machine)
+
+    def inspect(self, machine: Machine) -> list[Finding]:
+        """Run the playbook in check mode: anything it would change is drift."""
+        try:
+            changed = self.run(machine, check=True).recap.changed
+        except DriverError as exc:
+            return [Finding("config", f"check failed: {exc}", Phase.VALIDATING)]
+        findings = []
+        if changed:
+            detail = f"{changed} setting(s) differ from the playbook"
+            findings.append(Finding("config", detail, Phase.CONFIGURING))
+        return findings + self.inner.inspect(machine)
 
 
 def _ansible_playbook() -> str:
